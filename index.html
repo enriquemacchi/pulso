@@ -1847,7 +1847,7 @@ function viewTarjetas(){
     if (isOpen) {
       const lines = [].concat(x.ars ? x.ars.lines.map(q => Object.assign({ cur }, q)) : [], x.usd ? x.usd.lines.map(q => Object.assign({ cur:"USD" }, q)) : []);
       h += '<div class="stmt-l">' + lines.sort((p, q) => toBase(q.amount, q.cur) - toBase(p.amount, p.cur)).map(q => {
-        const label = q.proj ? (q.mov.sub ? "Suscripción, se carga el día " + q.day : "Mensual, el día " + q.day) : q.mov.ajusteResumen ? "Ajuste al total del banco" : q.n > 1 ? "Cuota " + q.num + " de " + q.n : q.sign < 0 ? "Devolución" : (q.mov.rec ? "Suscripción" : "Un pago");
+        const label = q.proj ? (q.mov.sub ? "Suscripción, se carga el día " + q.day : "Mensual, el día " + q.day) : q.mov.cargo ? "Cargo del resumen" : q.mov.ajusteResumen ? "Ajuste al total del banco" : q.n > 1 ? "Cuota " + q.num + " de " + q.n : q.sign < 0 ? "Devolución" : (q.mov.rec ? "Suscripción" : "Un pago");
         const inner = '<span class="t"><b>' + esc(q.mov.concept || catName(q.mov.cat)) + '</b><span class="meta"><span>' + esc(label) + '</span><span>' + esc(q.mov.type === "transfer" ? "Transferencia" : catName(q.mov.cat)) + '</span></span></span>' +
           '<span class="r"><b class="amt ' + (q.sign < 0 ? "pos" : q.proj ? "faint" : "") + '">' + money(q.sign * q.amount, q.sign < 0, q.cur) + '</b></span>';
         return q.proj ? '<div class="row">' + inner + '</div>' : '<button class="row" data-a="edit-mov" data-id="' + esc(q.mov.id) + '">' + inner + '</button>';
@@ -1857,8 +1857,8 @@ function viewTarjetas(){
       h += '<div class="stmt-f"><span>' + (paidTxt ? "Pagado " + paidTxt : x.state === "futuro" ? "Todavía no cerró, podés adelantar" : "") +
         (x.ars && x.key === mc.cv.prev.key ? ' <button class="link" data-a="card-adj" data-v="' + x.key + '">Ajustar al total del banco</button>' : "") + '</span>' +
         '<span style="display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end">' +
-        (canPay && x.pendArs > 0.5 ? '<button class="btn small" data-a="card-pay" data-v="' + x.key + '">' + (adelanto ? "Adelantar pago" : "Pagar pesos") + '</button>' : "") +
-        (canPay && x.pendUsd > 0.005 ? '<button class="btn small" data-a="card-pay-usd" data-v="' + x.key + '">Pagar dólares</button>' : "") + '</span></div>';
+        (canPay && (x.pendArs > 0.5 || x.pendUsd > 0.005) ? '<button class="btn small" data-a="card-pay-st" data-v="' + x.key + '">' + (adelanto ? "Adelantar pago" : "Pagar") + '</button>' : "") +
+        (x.state !== "futuro" ? '<button class="btn small ghost" data-a="card-cargo" data-v="' + x.key + '">+ Impuestos</button>' : "") + '</span></div>';
     }
     h += '</div>';
   });
@@ -2212,6 +2212,7 @@ function movForm(){
     h += '<div class="two"><div class="field"><label for="f-rate">Cotización (' + curSym(BASE()) + ' por ' + curSym(fxC) + ')</label><input id="f-rate" class="input" inputmode="decimal" autocomplete="off" placeholder="Por ejemplo, 1.250" value="' + esc(D.rateText) + '"></div>' +
       '<div class="field"><label for="f-baseamt">Total en ' + baseName + '</label><input id="f-baseamt" class="input" inputmode="decimal" autocomplete="off" placeholder="0" value="' + esc(D.baseText) + '"></div></div>';
     h += '<div class="calc" id="f-sum">' + cambioSummary() + '</div>';
+    if (isCard(D.fxAcc)) h += '<p class="credit" style="margin-top:8px">Estás pagando dólares de la tarjeta con pesos. Usá la cotización que te cobra el banco, con impuestos incluidos si corresponde. ' + (D.resumen === "auto" ? "Se aplica a lo más viejo pendiente en dólares." : D.resumen ? "Se aplica al resumen de " + esc(stmtName(stmtAt(accById(D.fxAcc), +String(D.resumen).split("-")[0], +String(D.resumen).split("-")[1] - 1))) + "." : "") + '</p>';
     h += '<div class="two"><div class="field"><label for="f-date">Fecha</label><input id="f-date" type="date" class="input" value="' + esc(D.date) + '"></div>' +
       '<div class="field"><label for="f-concept">Concepto</label><input id="f-concept" class="input" maxlength="80" placeholder="Opcional" value="' + esc(D.concept) + '"></div></div>';
   } else {
@@ -2353,6 +2354,74 @@ function saveAdjust(){
       acc:a.id, to:null, date:iso(s.close), rec:null, created:Date.now() });
   }
   UI.stOpen = D.key; closeSheet(); render(); toast("Resumen de " + stmtName(s) + ": " + fmtNum(T, accCur(a.id)));
+}
+
+/* pagar la tarjeta: elegir qué parte y con qué */
+function openPayChooser(key){
+  const a = accById(UI.card); if (!a) return;
+  const mc = mergedCard(a), x = key ? mc.list.find(k => k.key === key) : mc.next;
+  D = { card:a.id, key:x ? x.key : null }; openSheet(payChooser);
+}
+function payChooser(){
+  const a = accById(D.card), mc = mergedCard(a), x = D.key ? mc.list.find(k => k.key === D.key) : null, cur = accCur(a.id);
+  const usdFrom = S.config.accounts.filter(acc => acc.currency === "USD" && acc.kind !== "tarjeta" && acc.kind !== "objetivo");
+  let h = sheetHead("Pagar " + esc(a.name));
+  h += '<p class="muted" style="margin:0 0 12px;font-size:15px">' + (x ? "Resumen de " + esc(stmtName(x.s)) + ", vence el " + shortDate(x.s.due) + ". Debés " + esc(money(x.pendArs, false, cur)) + (x.pendUsd > 0.005 ? " y " + esc(money(x.pendUsd, false, "USD")) : "") + "." : "No hay saldo pendiente. Igual podés hacer un pago a cuenta.") + '</p>';
+  h += '<div class="group">' +
+    '<button class="item" data-a="pay-ars"><span class="l">' + accBadge(a) + '<span><b>Pagar pesos</b><small>' + (x && x.pendArs > 0.5 ? "Debés " + esc(money(x.pendArs, false, cur)) : "Pago a cuenta en pesos") + '</small></span></span>' + ic("right", 18) + '</button>' +
+    (twinOf(a) || (x && x.pendUsd > 0.005) ? '<button class="item" data-a="pay-usd-usd"' + (usdFrom.length ? "" : " disabled") + '><span class="l"><span class="cico" style="--c:#2F6F8F">' + ic("dollar", 17) + '</span><span><b>Pagar dólares con dólares</b><small>' + (usdFrom.length ? "Desde " + esc(usdFrom.map(u => u.name).join(", ")) : "No tenés cuentas en dólares") + '</small></span></span>' + ic("right", 18) + '</button>' +
+      '<button class="item" data-a="pay-usd-ars"><span class="l"><span class="cico" style="--c:var(--gold)">' + ic("swap", 17) + '</span><span><b>Pagar dólares con pesos</b><small>Al tipo de cambio que te cobra el banco</small></span></span>' + ic("right", 18) + '</button>' : "") +
+    '</div>';
+  return h;
+}
+function payDollarsWith(mode){
+  const a = accById(D.card), t = ensureTwin(a), mc = mergedCard(a), x = D.key ? mc.list.find(k => k.key === D.key) : null;
+  const amt = x && x.pendUsd > 0.005 ? fmtIn(x.pendUsd) : "", key = x && x.pendUsd > 0.005 ? x.key : "auto";
+  const concept = "Pago dólares " + a.name + (x ? " resumen de " + stmtName(x.s) : "");
+  if (mode === "usd") {
+    const from = bestAcc(acc => acc.currency === "USD" && (acc.kind === "banco" || acc.kind === "efectivo")) || bestAcc(acc => acc.currency === "USD" && acc.kind !== "tarjeta" && acc.kind !== "objetivo");
+    openMovForm(null, { type:"transfer", acc:from, to:t.id, amountText:amt, concept, resumen:key });
+  } else {
+    const base = bestAcc(acc => roleFor(acc) === "reserva" && acc.currency === BASE()) || bestAcc(acc => acc.currency === BASE() && acc.kind !== "tarjeta" && acc.kind !== "objetivo");
+    openMovForm(null, { type:"cambio", dir:"compra", baseAcc:base, fxAcc:t.id, fxText:amt, concept, resumen:key });
+  }
+}
+
+/* impuestos y cargos del resumen (sellos, IVA, percepciones, intereses, comisiones) */
+const CARGOS = ["Impuesto de sellos", "IVA", "Percepciones", "Intereses", "Comisión de mantenimiento", "Seguro de vida", "Otro cargo"];
+function ensureTaxCat(){
+  let c = S.config.categories.find(x => x.id === "impuestos");
+  if (!c) { c = { id:"impuestos", name:"Impuestos y comisiones", type:"gasto", color:"#9B4A3C", icon:"tag" }; S.config.categories.push(c); persistConfig(); }
+  return c;
+}
+function openCargo(key, m){
+  const a = accById(UI.card) || (m && accById(accById(m.acc) && accById(m.acc).twinOf ? accById(m.acc).twinOf : m.acc)); if (!a) return;
+  if (m) { const isUsd = !!(accById(m.acc) && accById(m.acc).twinOf); D = { id:m.id, _orig:clone(m), card:a.id, key:m.desde, concept:m.concept, amountText:fmtIn(m.amount), cardCur:isUsd ? "USD" : null }; }
+  else D = { id:null, card:a.id, key, concept:CARGOS[0], amountText:"", cardCur:null };
+  openSheet(cargoForm);
+}
+function cargoForm(){
+  const a = accById(D.card), p = String(D.key).split("-").map(Number), st = stmtAt(a, p[0], p[1] - 1);
+  let h = sheetHead((D.id ? "Editar cargo" : "Impuestos y cargos") + ", resumen de " + esc(stmtName(st)));
+  h += '<p class="muted" style="margin:0;font-size:14px">Los que aparecen al final del resumen. Cuentan como gasto en la categoría “Impuestos y comisiones”.</p>';
+  h += '<div class="field"><span class="lbl">Concepto</span><div class="chips" style="flex-wrap:wrap">' + CARGOS.map(c => '<button class="chip ' + (D.concept === c ? "on" : "") + '" data-a="f-cargo" data-v="' + esc(c) + '">' + esc(c) + '</button>').join("") + '</div></div>';
+  if (D.concept === "Otro cargo" || CARGOS.indexOf(D.concept) < 0) h += '<div class="field"><label for="f-concept">Nombre del cargo</label><input id="f-concept" class="input" maxlength="60" value="' + esc(CARGOS.indexOf(D.concept) < 0 ? D.concept : "") + '"></div>';
+  if (BASE() !== "USD") h += '<div class="field"><span class="lbl">Moneda</span><div class="seg">' + [["base", cap(curPlural(BASE()))], ["USD", "Dólares"]].map(x => '<button class="' + ((D.cardCur === "USD" ? "USD" : "base") === x[0] ? "on" : "") + '" data-a="f-cardcur" data-v="' + x[0] + '">' + x[1] + '</button>').join("") + '</div></div>';
+  h += '<div class="field"><label for="f-amt">Monto</label><input id="f-amt" class="input amt-in gasto" inputmode="decimal" placeholder="0,00" value="' + esc(D.amountText) + '"></div>';
+  h += '<div class="err" id="f-err"></div><div class="actions">' + (D.id ? '<button class="btn danger ' + (armed === "mov" ? "armed" : "") + '" data-a="f-del">' + (armed === "mov" ? "Confirmar" : "Eliminar") + '</button>' : "") + '<button class="btn green" data-a="f-save-cargo">Guardar</button></div>';
+  return h;
+}
+function saveCargo(){
+  syncDraft();
+  const a = accById(D.card); if (!a) return closeSheet();
+  const v = parseAmount(D.amountText);
+  if (!(v > 0)) return formError("Ingresá el monto del cargo.");
+  const concept = (CARGOS.indexOf(D.concept) >= 0 && D.concept !== "Otro cargo" ? D.concept : (D.concept || "").trim()) || "Cargo del resumen";
+  const acc = D.cardCur === "USD" && BASE() !== "USD" ? ensureTwin(a) : a, cat = ensureTaxCat();
+  const p = String(D.key).split("-").map(Number), st = stmtAt(a, p[0], p[1] - 1);
+  const mov = { id:D.id || newId(), type:"gasto", amount:round2(v), concept, cat:cat.id, acc:acc.id, to:null, date:iso(st.close), desde:D.key, cargo:true, rec:null, created:(D._orig && D._orig.created) || Date.now() };
+  upsertMov(mov, D._orig && D._orig.date);
+  UI.stOpen = D.key; closeSheet(); render(); toast("Cargo agregado al resumen de " + stmtName(st));
 }
 
 /* cuotas que ya venías pagando */
@@ -2759,15 +2828,27 @@ const A = {
   "tab": el => { UI.tab = el.dataset.tab; armed = null; render(); window.scrollTo(0, 0); },
   "new-mov": () => openMovForm(null),
   "new-mov-day": el => openMovForm(null, {date:el.dataset.v}),
-  "edit-mov": el => { const m = findMov(el.dataset.id); if (!m) return; if (m.ajusteResumen) openAdjust(m.acc, m.ajusteResumen); else if (m.previo) openPrevioForm(m); else openMovForm(m); },
+  "edit-mov": el => { const m = findMov(el.dataset.id); if (!m) return; if (m.cargo) { const ac = accById(m.acc); UI.card = ac && ac.twinOf ? ac.twinOf : m.acc; openCargo(m.desde, m); return; } if (m.ajusteResumen) openAdjust(m.acc, m.ajusteResumen); else if (m.previo) openPrevioForm(m); else openMovForm(m); },
   "card-adj": el => openAdjust(UI.card, el.dataset.v),
   "card-sub": () => openMovForm(null, { type:"gasto", acc:UI.card, cuotas:"sub" }),
-  "card-pay-any": () => {
+  "card-pay-st": el => openPayChooser(el.dataset.v),
+  "card-cargo": el => openCargo(el.dataset.v),
+  "f-cargo": el => { syncDraft(); D.concept = el.dataset.v; renderSheet(); },
+  "f-save-cargo": () => saveCargo(),
+  "pay-ars": () => {
+    const a = accById(D.card), mc = mergedCard(a), x = D.key ? mc.list.find(k => k.key === D.key) : null, cur = accCur(a.id);
+    const from = bestAcc(acc => roleFor(acc) === "reserva" && acc.currency === cur) || bestAcc(acc => acc.kind !== "objetivo" && acc.kind !== "tarjeta" && acc.currency === cur);
+    openMovForm(null, { type:"transfer", acc:from, to:a.id, amountText:x && x.pendArs > 0.5 ? fmtIn(x.pendArs) : "", concept:"Pago " + a.name + (x ? " resumen de " + stmtName(x.s) : ""), resumen:x && x.pendArs > 0.5 ? x.key : "auto" });
+  },
+  "pay-usd-usd": () => payDollarsWith("usd"),
+  "pay-usd-ars": () => payDollarsWith("ars"),
+  "card-pay-any-old": () => {
     const a = accById(UI.card); if (!a) return;
     const mc = mergedCard(a), nx = mc.next, cur = accCur(a.id);
     const from = bestAcc(x => roleFor(x) === "reserva" && x.currency === cur) || bestAcc(x => x.kind !== "objetivo" && x.kind !== "tarjeta" && x.currency === cur);
     openMovForm(null, { type:"transfer", acc:from, to:a.id, amountText:nx && nx.pendArs > 0.5 ? fmtIn(nx.pendArs) : "", concept:"Pago tarjeta " + a.name, resumen:nx && nx.pendArs > 0.5 ? nx.key : "auto" });
   },
+  "card-pay-any": () => openPayChooser(null),
   "card-pay-usd": el => {
     const a = accById(UI.card); if (!a) return;
     const t = twinOf(a), x = mergedCard(a).list.find(k => k.key === el.dataset.v); if (!t || !x) return;
