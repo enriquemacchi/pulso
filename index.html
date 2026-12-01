@@ -698,7 +698,7 @@ function cardStatementsRaw(a){
       const sign = m.type === "ingreso" ? -1 : 1;
       cuotasOf(m, a).forEach(q => { const st = get(q.s); st.total = round2(st.total + sign * q.amount); st.lines.push(Object.assign({ sign }, q)); });
     }
-    if (m.to === a.id && (m.type === "transfer" || m.type === "cambio") && m.resumen) {
+    if (m.to === a.id && (m.type === "transfer" || m.type === "cambio") && m.resumen && m.resumen !== "auto") {
       const p = String(m.resumen).split("-").map(Number); const st = get(stmtAt(a, p[0], p[1] - 1)); st.paid = round2(st.paid + (m.type === "cambio" ? m.amountTo : m.amount));
     }
   });
@@ -720,13 +720,25 @@ function cardStatementsRaw(a){
 function cardView(a){
   const now = new Date(), today0 = new Date(now.getFullYear(), now.getMonth(), now.getDate());
   const open = stmtOf(a, iso(now)), prev = stmtAt(a, open.y, open.m - 1);
-  const list = cardStatements(a).filter(st => st.key >= prev.key && (st.total > 0.005 || st.paid > 0.005));
+  const all = cardStatements(a);
+  // pagos a cuenta (sin resumen elegido): se reparten del resumen más viejo pendiente al más nuevo
+  // cada pago se aplica desde el último resumen cerrado a la fecha del pago, en orden, como hace el banco
+  all.forEach(st => { st.paidAuto = 0; });
+  allMovs().filter(m => m.to === a.id && (m.type === "transfer" || m.type === "cambio") && m.resumen === "auto").sort((x, y) => x.date.localeCompare(y.date)).forEach(m => {
+    let left = round2(m.type === "cambio" ? m.amountTo : m.amount);
+    const o = stmtOf(a, m.date), start = stmtAt(a, o.y, o.m - 1).key;
+    const win = all.filter(st => st.key >= start);
+    win.forEach(st => { if (left <= 0.005) return; const room = Math.max(0, st.total - st.paid - st.paidAuto); const take = Math.min(room, left); st.paidAuto = round2(st.paidAuto + take); left = round2(left - take); });
+    if (left > 0.005 && win.length) win[win.length - 1].paidAuto = round2(win[win.length - 1].paidAuto + left);
+  });
+  const list = all.filter(st => st.key >= prev.key && (st.total > 0.005 || st.paid + st.paidAuto > 0.005));
   list.forEach(st => {
-    st.pend = round2(Math.max(0, st.total - st.paid));
-    st.realPend = round2(Math.max(0, st.total - (st.proj || 0) - st.paid));
-    st.empty = st.total <= 0.005 && st.paid <= 0.005;
+    const paid = st.paid + st.paidAuto; st.paidTot = round2(paid);
+    st.pend = round2(Math.max(0, st.total - paid));
+    st.realPend = round2(Math.max(0, st.total - (st.proj || 0) - paid));
+    st.empty = st.total <= 0.005 && paid <= 0.005;
     st.state = st.key === prev.key ? (st.empty ? "sindatos" : st.pend <= 0.5 ? "pagado" : st.s.due < today0 ? "vencido" : "a pagar") : st.key === open.key ? "abierto" : "futuro";
-    if (st.state !== "pagado" && st.key !== prev.key && st.pend <= 0.5 && st.paid > 0) st.state = "pagado";
+    if (st.state !== "pagado" && st.key !== prev.key && st.pend <= 0.5 && paid > 0) st.state = "pagado";
   });
   const real = list.filter(st => !st.empty && st.total - (st.proj || 0) > 0.005);
   return { open, prev, list, pend:round2(sum(list.map(st => st.realPend))), next:list.find(st => st.pend > 0.5), last:real.length ? real[real.length - 1] : null };
@@ -880,6 +892,8 @@ function mergeMarket(n){
   const m = market(); let ch = false;
   if (Array.isArray(n.dolares) && n.dolares.length && (n.dolaresAt || 0) > (m.dolaresAt || 0)) { m.dolares = n.dolares; m.dolaresAt = n.dolaresAt; ch = true; }
   if (Array.isArray(n.inflacion) && n.inflacion.length && (n.inflacionAt || 0) > (m.inflacionAt || 0)) { m.inflacion = n.inflacion; m.inflacionAt = n.inflacionAt; ch = true; }
+  if (Array.isArray(n.pf) && n.pf.length && (n.pfAt || 0) > (m.pfAt || 0)) { m.pf = n.pf; m.pfAt = n.pfAt; ch = true; }
+  if (n.fci && Array.isArray(n.fci.list) && n.fci.list.length && (n.fciAt || 0) > (m.fciAt || 0)) { m.fci = n.fci; m.fciAt = n.fciAt; ch = true; }
   if (ch) { try { localStorage.setItem(MKT_KEY, JSON.stringify(m)); } catch (e) {} }
   return ch;
 }
@@ -896,6 +910,14 @@ async function fetchMarketDirect(force){
   }
   if (force || now - (m.inflacionAt || 0) > 12 * 3600000) {
     try { const d = await get("https://api.argentinadatos.com/v1/finanzas/indices/inflacion"); out.inflacion = d.slice(-60).map(x => [String(x.fecha).slice(0, 7), +x.valor]); out.inflacionAt = now; } catch (e) {}
+  }
+  if (force || now - (m.pfAt || 0) > 12 * 3600000) {
+    try {
+      const d = await get("https://api.argentinadatos.com/v1/finanzas/tasas/plazoFijo");
+      const pc = v => { v = Number(v); if (!isFinite(v) || v <= 0) return 0; return Math.round((v < 1.5 ? v * 100 : v) * 100) / 100; };
+      const pf = d.map(x => ({ n:String(x.entidad || x.banco || "").replace(/\s+S\.?A\.?U?\.?$/i, "").trim(), tna:pc(x.tnaClientes != null ? x.tnaClientes : x.tna), tnaNo:pc(x.tnaNoClientes) })).filter(x => x.n && x.tna > 0).sort((a, b) => b.tna - a.tna).slice(0, 25);
+      if (pf.length) { out.pf = pf; out.pfAt = now; }
+    } catch (e) {}
   }
   if (mergeMarket(out)) { applyAutoRate(); render(); }
 }
@@ -1217,7 +1239,8 @@ function movRow(m, showDate){
     else if (+m.cuotas > 1) metaParts.push("En " + m.cuotas + " cuotas");
   }
   if (m.rev) metaParts.push('<span class="rev">Elegí la categoría</span>');
-  if (m.type === "transfer" && m.resumen) { const p = String(m.resumen).split("-").map(Number), ca = accById(m.to); metaParts.push("Pago resumen de " + (ca ? stmtName(stmtAt(ca, p[0], p[1] - 1)) : MESES[p[1] - 1])); }
+  if ((m.type === "transfer" || m.type === "cambio") && m.resumen === "auto") metaParts.push("Pago a cuenta de la tarjeta");
+  else if (m.type === "transfer" && m.resumen) { const p = String(m.resumen).split("-").map(Number), ca = accById(m.to); metaParts.push("Pago resumen de " + (ca ? stmtName(stmtAt(ca, p[0], p[1] - 1)) : MESES[p[1] - 1])); }
   if (m.rec) metaParts.push("Mensual");
   const d = fromISO(m.date);
   return '<button class="row' + (UI.flash === m.id && Date.now() - (UI.flashAt || 0) < 2500 ? " flash" : "") + '" data-a="edit-mov" data-id="' + esc(m.id) + '">' + dot +
@@ -1225,7 +1248,7 @@ function movRow(m, showDate){
     '<span class="r"><b class="amt ' + cls + '">' + amt + '</b>' + (showDate ? '<small>' + d.getDate() + " " + MESES_C[d.getMonth()] + '</small>' : "") + '</span></button>';
 }
 
-const HOME_BLOCKS = [["mes","Tu mes"],["presupuestos","Presupuestos"],["cuentas","Tus cuentas"],["tarjetas","Tarjetas"],["objetivos","Objetivos de ahorro"],["movimientos","Últimos movimientos"]];
+const HOME_BLOCKS = [["mes","Tu mes"],["presupuestos","Presupuestos"],["cuentas","Tus cuentas"],["tarjetas","Tarjetas"],["inversiones","Inversiones"],["objetivos","Objetivos de ahorro"],["movimientos","Últimos movimientos"]];
 function homeOrder(){ const def = HOME_BLOCKS.map(b => b[0]); const o = (prefs.homeOrder || []).filter(x => def.indexOf(x) >= 0); def.forEach(x => { if (o.indexOf(x) < 0) o.push(x); }); return o; }
 const homeHidden = id => (prefs.homeHidden || []).indexOf(id) >= 0;
 const isFolded = id => (prefs.folded || []).indexOf(id) >= 0;
@@ -1237,7 +1260,7 @@ function viewInicio(){
   const bal = balances();
   let h = '<header class="top"><div class="brand">Pulso</div>' + syncBadge() + '</header>';
   h += homeHero(bal) + homeNotices();
-  const fns = { mes:homeMes, presupuestos:homePresupuestos, cuentas:homeCuentas, tarjetas:homeTarjetas, objetivos:homeObjetivos, movimientos:homeMovs };
+  const fns = { mes:homeMes, presupuestos:homePresupuestos, cuentas:homeCuentas, tarjetas:homeTarjetas, inversiones:homeInversiones, objetivos:homeObjetivos, movimientos:homeMovs };
   homeOrder().forEach(id => { if (!homeHidden(id)) h += fns[id](bal); });
   return h;
 }
@@ -1318,6 +1341,14 @@ function homeTarjetas(){
       (nx && nx.pendUsd > 0.005 ? '<small class="amt">+ ' + money(nx.pendUsd, false, "USD") + '</small>' : "") +
       (nx && incH.v > 0 ? '<small>' + pct((nx.pendArs + toBase(nx.pendUsd, "USD")) / incH.v) + ' de tus ingresos</small>' : "") + '</span></button>';
   }).join("") + '</div>';
+}
+function homeInversiones(){
+  const d = invData(), ideas = invIdeas(d), top = ideas.find(x => x[0] !== "check" && x[0] !== "dollar") || ideas[0];
+  let h = secHead("inversiones", "Inversiones", '<button class="link" data-a="goto-inv">Ver todo</button>', d.ociosa > 1000 ? '<small class="amt">' + money(d.ociosa) + ' sin rendir</small>' : "");
+  if (isFolded("inversiones")) return h;
+  return h + '<button class="row" data-a="goto-inv" style="background:var(--sheet);border-radius:16px;border:0;padding:14px">' +
+    '<span class="cico" style="--c:#2F6F8F">' + ic(top ? top[0] : "trend", 17) + '</span><span class="t"><b style="white-space:normal">' + esc(top ? top[1] : "Mirá dónde rinde hoy tu plata") + '</b>' +
+    '<span class="meta"><span>' + (d.colchon != null ? "Fondo de emergencia: " + d.colchon.toFixed(1).replace(".", ",") + " meses" : "Tasas de plazo fijo y money market") + '</span></span></span><span class="r">' + ic("right", 18) + '</span></button>';
 }
 function homeObjetivos(bal){
   const goals = S.config.accounts.filter(a => a.kind === "objetivo");
@@ -1587,6 +1618,7 @@ function anPatrimonio(){
     }).join("") + '</div>';
   });
   h += '<p class="muted" style="font-size:13px;margin-top:14px">Para cambiar en qué grupo aparece una cuenta, editala en Ajustes y elegí “Dónde se muestra”.</p>';
+  h += '<button class="btn ghost block" style="margin-top:12px" data-a="goto-inv">Ver ideas de inversión</button>';
   return h;
 }
 function openValueForm(id){ const a = accById(id); if (!a) return; D = { id, valueText:fmtIn(balances()[id] || 0) }; openSheet(valueForm); }
@@ -1786,7 +1818,7 @@ function viewTarjetas(){
     ((mc.pendArs > 0.5 || mc.pendUsd > 0.005) ? '<p class="muted" style="margin:8px 0 0;font-size:14px">Deuda total en cuotas: ' + money(mc.pendArs, false, cur) + (mc.pendUsd > 0.005 ? " + " + money(mc.pendUsd, false, "USD") : "") +
       (mc.last ? ", repartida hasta el resumen de " + esc(stmtName(mc.last.s)) : "") + '.</p>' : "") +
     '<p class="muted" style="margin:6px 0 0;font-size:14px">Cierra el ' + (+a.cierre || 25) + ' y vence el ' + (+a.vence || 5) + ' de cada mes. <button class="link" data-a="edit-acc" data-id="' + esc(a.id) + '">Cambiar</button></p>' +
-    '<div class="btnrow"><button class="btn green small" data-a="card-buy">Nueva compra</button><button class="btn ghost small" data-a="card-sub">Nueva suscripción</button><button class="btn ghost small" data-a="card-previo">Cuotas que ya venías pagando</button></div></div>';
+    '<div class="btnrow"><button class="btn small" data-a="card-pay-any">Pagar tarjeta</button><button class="btn green small" data-a="card-buy">Nueva compra</button><button class="btn ghost small" data-a="card-sub">Nueva suscripción</button><button class="btn ghost small" data-a="card-previo">Cuotas que ya venías pagando</button></div></div>';
 
   if (!mc.list.length) return h + '<div class="empty" style="margin-top:14px"><p>Todavía no hay consumos ni cuotas en esta tarjeta. Empezá por las cuotas que ya venías pagando: las ves en tu último resumen, en “cuotas a vencer”.</p></div>';
 
@@ -1820,12 +1852,12 @@ function viewTarjetas(){
           '<span class="r"><b class="amt ' + (q.sign < 0 ? "pos" : q.proj ? "faint" : "") + '">' + money(q.sign * q.amount, q.sign < 0, q.cur) + '</b></span>';
         return q.proj ? '<div class="row">' + inner + '</div>' : '<button class="row" data-a="edit-mov" data-id="' + esc(q.mov.id) + '">' + inner + '</button>';
       }).join("") + '</div>';
-      const paidTxt = [x.ars && x.ars.paid > 0 ? money(x.ars.paid, false, cur) : "", x.usd && x.usd.paid > 0 ? money(x.usd.paid, false, "USD") : ""].filter(Boolean).join(" + ");
-      const canPay = x.state !== "futuro";
-      h += '<div class="stmt-f"><span>' + (paidTxt ? "Pagado " + paidTxt : x.state === "futuro" ? "Todavía no cerró" : "") +
+      const paidTxt = [x.ars && x.ars.paidTot > 0 ? money(x.ars.paidTot, false, cur) : "", x.usd && x.usd.paidTot > 0 ? money(x.usd.paidTot, false, "USD") : ""].filter(Boolean).join(" + ");
+      const canPay = true, adelanto = x.state === "futuro" || x.state === "abierto";
+      h += '<div class="stmt-f"><span>' + (paidTxt ? "Pagado " + paidTxt : x.state === "futuro" ? "Todavía no cerró, podés adelantar" : "") +
         (x.ars && x.key === mc.cv.prev.key ? ' <button class="link" data-a="card-adj" data-v="' + x.key + '">Ajustar al total del banco</button>' : "") + '</span>' +
         '<span style="display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end">' +
-        (canPay && x.pendArs > 0.5 ? '<button class="btn small" data-a="card-pay" data-v="' + x.key + '">Pagar pesos</button>' : "") +
+        (canPay && x.pendArs > 0.5 ? '<button class="btn small" data-a="card-pay" data-v="' + x.key + '">' + (adelanto ? "Adelantar pago" : "Pagar pesos") + '</button>' : "") +
         (canPay && x.pendUsd > 0.005 ? '<button class="btn small" data-a="card-pay-usd" data-v="' + x.key + '">Pagar dólares</button>' : "") + '</span></div>';
     }
     h += '</div>';
@@ -1861,6 +1893,102 @@ function flowSection(inc){
   }).join("") + '</div>';
   return h + '<p class="credit">Ingreso de referencia: ' + money(inc.v) + ' por mes, ' + (inc.src === "rec" ? "según tus ingresos mensuales (" + esc(inc.names.join(", ")) + ")" : "según el promedio de tus últimos " + inc.n + " meses") + '.' +
     (fx.v > 0 ? ' Gastos fijos: ' + esc(fx.names.join(", ")) + '.' : "") + ' Lo que te queda es para el resto de tus gastos del mes.</p>';
+}
+
+/* inversiones: diagnóstico con tus datos + tasas de mercado. Informativo, no es asesoramiento. */
+const PERFILES = { conservador:["Conservador", 6], moderado:["Moderado", 4], arriesgado:["Arriesgado", 3] };
+const perfil = () => PERFILES[S.config.settings.perfil] ? S.config.settings.perfil : "moderado";
+function invData(){
+  const bal = balances(), val = a => toBase(bal[a.id] || 0, a.currency);
+  const byRole = r => S.config.accounts.filter(a => roleFor(a) === r);
+  const dispA = byRole("disponible"), resA = byRole("reserva"), invA = byRole("patrimonio"), goalA = byRole("objetivo");
+  const disp = sum(dispA.map(val)), reserva = sum(resA.map(val)), inv = sum(invA.map(val)), goals = sum(goalA.map(val));
+  const debt = -sum(cards().map(val).filter(v => v < 0));
+  // gasto mensual de referencia: promedio de los últimos 3 periodos con gastos, o fijos + tarjeta si no hay historia
+  const gs = [1, 2, 3].map(k => { const p = periodOf(new Date(), -k); return totals(statMovs(p.start, p.end)).gas; }).filter(v => v > 0);
+  let gasto = gs.length ? sum(gs) / gs.length : 0, gastoSrc = gs.length ? "prom" : null;
+  if (!gasto) {
+    const p = periodOf(new Date()), t = totals(statMovs(p.start, p.end)), now0 = new Date();
+    const el = Math.max(1, daysBetween(p.start, new Date(now0.getFullYear(), now0.getMonth(), now0.getDate())) + 1), tot = daysBetween(p.start, p.end);
+    if (t.gas > 0) { gasto = t.gas / el * tot; gastoSrc = "proy"; }
+  }
+  const nextCards = round2(sum(primaryCards().map(c => mergedCard(c).next).filter(Boolean).map(x => x.pendArs + toBase(x.pendUsd, "USD"))));
+  const tarjetaSinCubrir = Math.max(0, nextCards - reserva);
+  const ociosa = gasto > 0 ? Math.max(0, disp - gasto - tarjetaSinCubrir) : 0;
+  const colchon = gasto > 0 ? (disp + inv + goals) / gasto : null, colchonLiq = gasto > 0 ? disp / gasto : null;
+  // mezcla por moneda
+  let pesos = 0, dolares = 0;
+  S.config.accounts.forEach(a => { if (a.kind === "tarjeta") return; const v = val(a); if (v <= 0) return; if (a.currency === "USD") dolares += v; else pesos += v; });
+  const m = market(), inf = inflData();
+  const infM = inf.last ? inf.last[1] / 100 : null;
+  const pf = (m.pf || []).slice(0, 5), mm = m.fci && m.fci.list ? m.fci.list : [];
+  const mmBest = mm.length ? mm.slice().sort((a, b) => b.tna - a.tna)[0] : null, mmRef = m.fci && m.fci.med ? m.fci.med : (mmBest ? mmBest.tna : null);
+  return { disp, reserva, inv, goals, debt, gasto, gastoSrc, nextCards, ociosa, colchon, colchonLiq, pesos, dolares, dispA, inf, infM, pf, mm, mmRef, mmBest, m };
+}
+const realM = (tna, infM) => (1 + tna / 100 / 12) / (1 + infM) - 1;
+function invIdeas(d){
+  const ideas = [], meses = PERFILES[perfil()][1];
+  if (d.colchon != null) {
+    if (d.colchon < meses) ideas.push(["flag", "Completá tu fondo de emergencia", "Hoy tus ahorros cubren " + d.colchon.toFixed(1).replace(".", ",") + " meses de gastos y para un perfil " + PERFILES[perfil()][0].toLowerCase() + " se suelen recomendar " + meses + ". Te faltan unos " + money((meses - d.colchon) * d.gasto) + ". Conviene tenerlos en algo que puedas sacar en el día, como un fondo money market o una cuenta remunerada, antes de tomar inversiones de más riesgo."]);
+    else ideas.push(["check", "Tu fondo de emergencia está cubierto", "Tus ahorros cubren " + d.colchon.toFixed(1).replace(".", ",") + " meses de gastos, por encima de los " + meses + " que se recomiendan para tu perfil. Lo que sumes de acá en adelante lo podés pensar con un horizonte más largo."]);
+  }
+  if (d.ociosa > 1000) {
+    const ref = d.mmRef, pf1 = d.pf[0];
+    ideas.push(["cash", "Tenés plata sin rendir", "En " + d.dispA.map(a => a.name).join(" y ") + " tenés unos " + money(d.ociosa) + " por encima de lo que gastás en un mes y de lo que necesitás para la tarjeta." +
+      (ref ? " En un fondo money market (hoy alrededor de " + String(ref).replace(".", ",") + "% TNA) rendirían unos " + money(d.ociosa * ref / 100 / 12) + " por mes, con la plata disponible en el día." : "") +
+      (pf1 ? " En un plazo fijo a 30 días al " + String(pf1.tna).replace(".", ",") + "% serían unos " + money(d.ociosa * pf1.tna / 100 / 12) + ", pero la plata queda inmovilizada." : "")]);
+  }
+  if (d.infM != null && d.pf.length) {
+    const r = realM(d.pf[0].tna, d.infM);
+    ideas.push([r >= 0 ? "trend" : "pulse", r >= 0 ? "El plazo fijo hoy le gana a la inflación" : "El plazo fijo hoy rinde menos que la inflación",
+      "La mejor tasa a 30 días (" + String(d.pf[0].tna).replace(".", ",") + "% TNA) equivale a " + (d.pf[0].tna / 12).toFixed(2).replace(".", ",") + "% por mes, contra una inflación de " + String(d.inf.last[1]).replace(".", ",") + "% en " + ymName(d.inf.last[0]) + ". " +
+      (r >= 0 ? "En términos reales ganarías alrededor de " + (r * 100).toFixed(2).replace(".", ",") + "% por mes, si la inflación se mantiene." : "En términos reales perderías alrededor de " + (Math.abs(r) * 100).toFixed(2).replace(".", ",") + "% por mes de poder de compra.")]);
+  }
+  const tot = d.pesos + d.dolares;
+  if (tot > 0) {
+    const pu = d.dolares / tot;
+    ideas.push(["dollar", "Tu mezcla de monedas", "El " + pct(pu) + " de lo que tenés está en dólares y el " + pct(1 - pu) + " en pesos. Los dólares te protegen de una devaluación pero no rinden en pesos; los pesos rinden tasa pero pierden si el dólar sube más rápido. " +
+      (perfil() === "conservador" ? "Con un perfil conservador, lo habitual es priorizar que la parte en pesos que vas a usar pronto esté en instrumentos líquidos." : perfil() === "arriesgado" ? "Con un perfil arriesgado, la parte de largo plazo admite instrumentos con más volatilidad, como bonos, CEDEARs o acciones, eligiéndolos con tu ALyC." : "Con un perfil moderado, se suele combinar una parte líquida en pesos para el día a día con ahorro en dólares o instrumentos a más largo plazo.")]);
+  }
+  if (d.debt > 0 && d.gasto > 0 && d.debt > d.gasto * 2) ideas.push(["card", "Ojo con la deuda en cuotas", "Tenés " + money(d.debt) + " en cuotas de tarjeta, más de dos meses de gastos. Antes de invertir a largo plazo, asegurate de que tus ingresos de los próximos meses las cubran (lo ves en Tarjetas → Cuánto te comprometen)."]);
+  return ideas;
+}
+const bigMoney = v => prefs.hidden ? "••••••" : Math.abs(v) >= 1e7 ? shortMoney(v) : money(v);
+function viewInversiones(){
+  let h = '<header class="top"><button class="iconbtn back" data-a="tab" data-tab="inicio" aria-label="Volver al inicio">' + ic("left") + '</button><h1 class="title" style="margin:6px 0 4px;flex:1">Inversiones</h1>' + syncBadge() + '</header>';
+  const d = invData(), pf = perfil();
+  h += '<div class="seg" style="margin-bottom:6px">' + Object.keys(PERFILES).map(k => '<button class="' + (pf === k ? "on" : "") + '" data-a="perfil" data-v="' + k + '">' + PERFILES[k][0] + '</button>').join("") + '</div>' +
+    '<p class="credit" style="margin:2px 2px 12px">Tu perfil cambia cuántos meses de colchón se recomiendan y el tono de las sugerencias.</p>';
+
+  // tu situación
+  h += '<div class="sec"><h2>Tu situación</h2></div><div class="metrics" style="margin-top:0">' +
+    '<div class="metric"><span>Fondo de emergencia</span><b class="' + (d.colchon == null ? "" : d.colchon >= PERFILES[pf][1] ? "pos" : "neg") + '">' + (d.colchon == null ? "—" : d.colchon.toFixed(1).replace(".", ",") + " meses") + '</b><small>' + (d.colchon == null ? "Cargá al menos un mes de gastos para calcularlo" : "Recomendado: " + PERFILES[pf][1] + " meses. Solo lo disponible: " + d.colchonLiq.toFixed(1).replace(".", ",")) + '</small></div>' +
+    '<div class="metric"><span>Plata sin rendir</span><b class="amt">' + bigMoney(d.ociosa) + '</b><small>Disponible por encima de un mes de gastos y de la tarjeta</small></div>' +
+    '<div class="metric"><span>Gasto mensual</span><b class="amt">' + (d.gasto ? bigMoney(d.gasto) : "—") + '</b><small>' + (d.gastoSrc === "prom" ? "Promedio de tus últimos meses" : d.gastoSrc === "proy" ? "Proyectado con este mes" : "Sin datos todavía") + '</small></div>' +
+    '<div class="metric"><span>Invertido y ahorrado</span><b class="amt">' + bigMoney(d.inv + d.goals) + '</b><small>Inversiones, dólares y objetivos</small></div></div>';
+  const tot = d.pesos + d.dolares;
+  if (tot > 0) h += '<div class="chart" style="padding:14px 16px;margin-top:10px"><div class="legend" style="padding:0 0 8px"><span><i style="background:var(--green)"></i>Pesos ' + pct(d.pesos / tot) + '</span><span><i style="background:#2F6F8F"></i>Dólares ' + pct(d.dolares / tot) + '</span></div>' +
+    '<div class="stack" style="height:12px;margin:0"><i style="width:' + (d.pesos / tot * 100).toFixed(1) + '%;background:var(--green)"></i><i style="width:' + (d.dolares / tot * 100).toFixed(1) + '%;background:#2F6F8F"></i></div></div>';
+
+  // ideas
+  const ideas = invIdeas(d);
+  if (ideas.length) h += '<div class="sec"><h2>Para considerar</h2></div><div class="ledger dest">' + ideas.map(x =>
+    '<div class="row" style="align-items:flex-start"><span class="cico" style="--c:' + (x[0] === "check" || x[0] === "trend" ? "var(--green)" : x[0] === "flag" || x[0] === "pulse" || x[0] === "card" ? "var(--gold)" : "#2F6F8F") + '">' + ic(x[0], 17) + '</span><span class="t" style="grid-column:2 / -1"><b style="white-space:normal">' + esc(x[1]) + '</b><span class="muted" style="display:block;font-size:14px;margin-top:3px;line-height:1.45">' + esc(x[2]) + '</span></span></div>').join("") + '</div>';
+
+  // dónde rinde hoy
+  h += '<div class="sec"><h2>Dónde rinde hoy</h2>' + (d.m.pfAt || d.m.fciAt ? '<small>Actualizado ' + fmtDate(new Date(Math.max(d.m.pfAt || 0, d.m.fciAt || 0)).toISOString()) + '</small>' : "") + '</div>';
+  if (!d.pf.length && !d.mm.length) h += '<div class="notice"><p>Todavía no llegaron las tasas. Se traen al sincronizar con Google; si recién actualizaste el script, tocá “Sincronizado” arriba.</p></div>';
+  const rowRate = (name, tna, extra) => {
+    const r = d.infM != null ? realM(tna, d.infM) : null;
+    return '<div class="row"><span class="t"><b>' + esc(name) + '</b><span class="meta"><span>' + (tna / 12).toFixed(2).replace(".", ",") + '% por mes</span>' + (extra ? '<span>' + extra + '</span>' : "") + '</span></span>' +
+      '<span class="r"><b class="amt">' + String(tna).replace(".", ",") + '% TNA</b>' + (r != null ? '<small class="' + (r >= 0 ? "pos" : "neg") + '">' + (r >= 0 ? "+" : "−") + (Math.abs(r) * 100).toFixed(2).replace(".", ",") + '% real por mes</small>' : "") + '</span></div>';
+  };
+  if (d.mm.length) h += '<p class="muted" style="margin:6px 2px 6px;font-size:14px"><b>Fondos money market</b>: rescate en el día, rendimiento variable. Los de mayor tamaño:</p><div class="ledger flow">' + d.mm.slice(0, 6).map(x => rowRate(x.n, x.tna, "")).join("") + '</div>';
+  if (d.pf.length) h += '<p class="muted" style="margin:14px 2px 6px;font-size:14px"><b>Plazo fijo a 30 días</b>: tasa fija, la plata queda inmovilizada. Las mejores tasas para clientes:</p><div class="ledger flow">' + d.pf.map(x => rowRate(x.n, x.tna, x.tnaNo > 0 && x.tnaNo !== x.tna ? "No clientes " + String(x.tnaNo).replace(".", ",") + "%" : "")).join("") + '</div>';
+  if (d.infM != null) h += '<p class="credit">“Real por mes” compara cada tasa con la inflación de ' + esc(ymName(d.inf.last[0])) + ' (' + String(d.inf.last[1]).replace(".", ",") + '%). Fuentes: BCRA, CAFCI e INDEC vía ArgentinaDatos.</p>';
+
+  h += '<div class="notice" style="margin-top:18px"><p>Esto es información para que decidas vos, calculada con tus datos y tasas públicas. No es asesoramiento financiero personalizado: los rendimientos pasados no garantizan los futuros y para elegir instrumentos concretos conviene consultarlo con un asesor o con tu ALyC.</p></div>';
+  return h;
 }
 
 /* ajustes */
@@ -1975,7 +2103,7 @@ function render(){
   const act = document.activeElement, focusId = act && act.id === "q" ? "q" : null;
   const selS = focusId ? act.selectionStart : 0;
   if (Sync.mode === "loading") v.innerHTML = '<div class="loading">Abriendo tus cuentas…</div>';
-  else v.innerHTML = ({inicio:viewInicio, movs:viewMovs, analisis:viewAnalisis, ajustes:viewAjustes, tarjetas:viewTarjetas})[UI.tab]();
+  else v.innerHTML = ({inicio:viewInicio, movs:viewMovs, analisis:viewAnalisis, ajustes:viewAjustes, tarjetas:viewTarjetas, inversiones:viewInversiones})[UI.tab]();
   $$(".tab").forEach(b => b.classList.toggle("on", b.dataset.tab === UI.tab));
   if (lastTab !== UI.tab && Sync.mode !== "loading") { v.classList.remove("enter"); void v.offsetWidth; if (lastTab !== null && !reduceMotion()) v.classList.add("enter"); lastTab = UI.tab; }
   countUp();
@@ -2110,8 +2238,10 @@ function movForm(){
       const ca = accById(D.to), cv = cardView(ca);
       const opts = [cv.prev, cv.open].concat(cv.list.map(st => st.s)).filter((x, i, arr) => arr.findIndex(y => y.key === x.key) === i).sort((x, y) => x.key < y.key ? -1 : 1);
       if (D.resumen === undefined) { const pv = cv.list.find(st => st.key === cv.prev.key); D.resumen = pv && pv.pend > 0.5 ? cv.prev.key : cv.open.key; }
-      h += '<div class="field"><label for="f-resumen">Es el pago del</label><select id="f-resumen" class="input"><option value="">No es un pago de resumen</option>' +
-        opts.map(x => '<option value="' + x.key + '"' + (D.resumen === x.key ? " selected" : "") + '>Resumen de ' + esc(stmtName(x)) + ' (vence ' + shortDate(x.due) + ')</option>').join("") + '</select></div>';
+      h += '<div class="field"><label for="f-resumen">Aplicar el pago a</label><select id="f-resumen" class="input"><option value="auto"' + (D.resumen === "auto" ? " selected" : "") + '>Pago a cuenta: lo más viejo pendiente primero</option>' +
+        opts.map(x => { const st = cv.list.find(z => z.key === x.key); return '<option value="' + x.key + '"' + (D.resumen === x.key ? " selected" : "") + '>Resumen de ' + esc(stmtName(x)) + ' (vence ' + shortDate(x.due) + (st && st.pend > 0.5 ? ", debe " + esc(fmtNum(st.pend, accCur(ca.id))) : st && st.state === "pagado" ? ", pagado" : "") + ')</option>'; }).join("") +
+        '<option value=""' + (D.resumen === "" ? " selected" : "") + '>No es un pago de la tarjeta</option></select>' +
+        '<small class="muted" style="display:block;margin-top:6px;font-size:13px">Podés pagar antes del vencimiento o adelantar un resumen que todavía no cerró.</small></div>';
     }
     if (D.cuotas !== "sub" || !isCard(D.acc) || D.type !== "gasto") h += '<div class="field"><button class="toggle" data-a="f-repeat" role="switch" aria-checked="' + D.repeat + '"><span><b style="font-weight:500">Repetir cada mes</b><br><small class="muted">Te avisa para registrarlo el mismo día de cada mes</small></span><span class="sw ' + (D.repeat ? "on" : "") + '"></span></button></div>';
     if (D.repeat && (D.cuotas !== "sub" || !isCard(D.acc))) h += '<div class="field"><button class="toggle" data-a="f-auto" role="switch" aria-checked="' + !!D.auto + '"><span><b style="font-weight:500">Cargarlo solo cada mes</b><br><small class="muted">Lo registra automáticamente ese día, sin preguntarte</small></span><span class="sw ' + (D.auto ? "on" : "") + '"></span></button></div>';
@@ -2527,7 +2657,7 @@ function buildWorkbook(){
   cards().forEach(a => {
     const cv = cardView(a), c = accCur(a.id);
     cv.list.forEach(st => {
-      r5.push([T(a.name), {v:excelDate(iso(new Date(st.s.due.getFullYear(), st.s.due.getMonth(), 1))), s:7}, {v:excelDate(iso(st.s.close)), s:2}, {v:excelDate(iso(st.s.due)), s:2}, T(c), M(st.total), M(st.paid), M(st.pend), T(est[st.state] || "")]);
+      r5.push([T(a.name), {v:excelDate(iso(new Date(st.s.due.getFullYear(), st.s.due.getMonth(), 1))), s:7}, {v:excelDate(iso(st.s.close)), s:2}, {v:excelDate(iso(st.s.due)), s:2}, T(c), M(st.total), M(st.paidTot != null ? st.paidTot : st.paid), M(st.pend), T(est[st.state] || "")]);
       st.lines.forEach(q => r6.push([T(a.name), {v:excelDate(iso(new Date(st.s.due.getFullYear(), st.s.due.getMonth(), 1))), s:7}, {v:excelDate(iso(st.s.due)), s:2}, T((q.mov.concept || "") + (q.proj ? " (estimado)" : "")), T(q.mov.type === "transfer" ? "" : catName(q.mov.cat)),
         T(q.n > 1 ? q.num + "/" + q.n : "1/1"), T(c), M(q.sign * q.amount)]));
     });
@@ -2632,6 +2762,12 @@ const A = {
   "edit-mov": el => { const m = findMov(el.dataset.id); if (!m) return; if (m.ajusteResumen) openAdjust(m.acc, m.ajusteResumen); else if (m.previo) openPrevioForm(m); else openMovForm(m); },
   "card-adj": el => openAdjust(UI.card, el.dataset.v),
   "card-sub": () => openMovForm(null, { type:"gasto", acc:UI.card, cuotas:"sub" }),
+  "card-pay-any": () => {
+    const a = accById(UI.card); if (!a) return;
+    const mc = mergedCard(a), nx = mc.next, cur = accCur(a.id);
+    const from = bestAcc(x => roleFor(x) === "reserva" && x.currency === cur) || bestAcc(x => x.kind !== "objetivo" && x.kind !== "tarjeta" && x.currency === cur);
+    openMovForm(null, { type:"transfer", acc:from, to:a.id, amountText:nx && nx.pendArs > 0.5 ? fmtIn(nx.pendArs) : "", concept:"Pago tarjeta " + a.name, resumen:nx && nx.pendArs > 0.5 ? nx.key : "auto" });
+  },
   "card-pay-usd": el => {
     const a = accById(UI.card); if (!a) return;
     const t = twinOf(a), x = mergedCard(a).list.find(k => k.key === el.dataset.v); if (!t || !x) return;
@@ -2705,6 +2841,8 @@ const A = {
   "st-toggle": el => { const cv = cardView(accById(UI.card)); const cur = UI.stOpen || (cv.next ? cv.next.key : (cv.list[0] || {}).key); UI.stOpen = cur === el.dataset.v ? "_none" : el.dataset.v; render(); },
   "f-save-previo": () => savePrevio(),
   "crit": el => { S.config.settings.criterio = el.dataset.v === "percibido" ? "percibido" : "devengado"; persistConfig(); render(); toast(el.dataset.v === "percibido" ? "Criterio percibido" : "Criterio devengado"); },
+  "goto-inv": () => { UI.tab = "inversiones"; render(); window.scrollTo(0, 0); },
+  "perfil": el => { S.config.settings.perfil = el.dataset.v; persistConfig(); render(); },
   "fold": el => { const id = el.dataset.v, f = prefs.folded || []; prefs.folded = f.indexOf(id) >= 0 ? f.filter(x => x !== id) : f.concat([id]); savePrefs(); render(); },
   "home-move": el => { const o = homeOrder(), i = o.indexOf(el.dataset.v), j = i + (+el.dataset.d); if (i < 0 || j < 0 || j >= o.length) return; o.splice(j, 0, o.splice(i, 1)[0]); prefs.homeOrder = o; savePrefs(); render(); },
   "home-toggle": el => { const id = el.dataset.v, hd = prefs.homeHidden || []; prefs.homeHidden = hd.indexOf(id) >= 0 ? hd.filter(x => x !== id) : hd.concat([id]); savePrefs(); render(); },
